@@ -145,8 +145,9 @@ internal object SpeechModel {
     @Synchronized fun decode(app: Context, pcm: ShortArray, count: Int, options: SpeechOptions, job: Long): Decoded {
         val before = opened
         decodeAt = 0L; decodeCpu = -1L; whisperRan = false
+        val tinySupported = setOf("en", "hi", "hi-Latn")
         val tinyLang = options.spoken.code.takeIf {
-            !options.translate && (it == "en" || it == "hi" || it == "hi-Latn") && options.candidates.size <= 1
+            !options.translate && it in tinySupported && options.candidates.all { lang -> lang.code in tinySupported }
         }
         val tinyText = if (tinyLang != null) decodeTinyAsr(app, pcm, count, tinyLang, job) else null
         val decoded = if (tinyText != null) {
@@ -298,7 +299,7 @@ internal object SpeechModel {
             val asrFile = extractTinyAsrAsset(app, pack)
             val vadFile = extractTinyAsrAsset(app, TinyAsr.VAD_FILE)
             val paraFile = runCatching { extractTinyAsrAsset(app, TinyAsr.PARA_FILE) }.getOrNull()
-            unload(); freeEnglish(); freeTinyAsr()
+            unload(); freeEnglish(); freeTinyAsrPack()
             val handle = TinyAsr.load(asrFile.absolutePath, vadFile.absolutePath, paraFile?.absolutePath, threads)
             tinyAsrUsed = true
             opened++
@@ -335,7 +336,8 @@ internal object SpeechModel {
         val lid = openTinyLid(app)
         if (lid == 0L) return null
         return try {
-            TinyAsr.detectLanguage(lid, pcm, count, "en,hi")
+            val lidCount = minOf(count, 16_000 * 5)
+            TinyAsr.detectLanguage(lid, pcm, lidCount, "en,hi")
         } catch (t: Throwable) {
             Log.w("HexSpeech", "tinylid detect failed: ${t.javaClass.simpleName}")
             null
@@ -357,7 +359,7 @@ internal object SpeechModel {
         if (!openTinyAsr(app, modelLang)) return null
         decodeStarts()
         return try {
-            val raw = TinyAsr.decode(tinyAsr, pcm, count, modelLang, 4, job)?.trim() ?: return null
+            val raw = TinyAsr.decode(tinyAsr, pcm, count, modelLang, 2, job)?.trim() ?: return null
             if (raw.isEmpty() && abandoned != job) return null
             if (resolved == "hi-Latn") Hinglish.transliterate(raw) else raw
         } catch (t: Throwable) {
@@ -366,10 +368,14 @@ internal object SpeechModel {
         }
     }
 
-    private fun freeTinyAsr() {
+    private fun freeTinyAsrPack() {
         if (tinyAsr != 0L) TinyAsr.free(tinyAsr)
         tinyAsr = 0L
         tinyAsrPack = null
+    }
+
+    private fun freeTinyAsr() {
+        freeTinyAsrPack()
         if (tinyLid != 0L) TinyAsr.freeLid(tinyLid)
         tinyLid = 0L
     }
