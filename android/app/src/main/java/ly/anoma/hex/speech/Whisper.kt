@@ -359,8 +359,9 @@ internal object SpeechModel {
         if (!openTinyAsr(app, modelLang)) return null
         decodeStarts()
         return try {
-            val raw = TinyAsr.decode(tinyAsr, pcm, count, modelLang, 2, job)?.trim() ?: return null
-            if (raw.isEmpty() && abandoned != job) return null
+            val first = TinyAsr.decode(tinyAsr, pcm, count, modelLang, 2, job)
+            val raw = (first ?: if (abandoned != job) TinyAsr.decode(tinyAsr, pcm, count, modelLang, 2, job) else null)?.trim()
+                ?: return null
             if (resolved == "hi-Latn") Hinglish.transliterate(raw) else raw
         } catch (t: Throwable) {
             Log.w("HexSpeech", "TinyASR decode failed: ${t.javaClass.simpleName}")
