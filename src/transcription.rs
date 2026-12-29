@@ -84,6 +84,8 @@ use serde::{Deserialize, Serialize};
 use crate::apple_speech::AppleSpeech;
 #[cfg(target_os = "macos")]
 use crate::parakeet::Parakeet;
+#[cfg(target_os = "macos")]
+use crate::tiny_asr::TinyAsr;
 #[cfg(not(target_os = "macos"))]
 use crate::transcription::models::TranscriptionModelId;
 #[cfg(target_os = "macos")]
@@ -119,6 +121,7 @@ pub struct SpeechBackend {
 pub enum Transcriber {
     Gguf(Box<Parakeet>),
     AppleSpeech(AppleSpeech),
+    TinyAsr(Box<TinyAsr>),
 }
 
 #[cfg(target_os = "macos")]
@@ -140,6 +143,7 @@ impl Transcriber {
                 .map(Box::new)
                 .map(Self::Gguf),
             ModelRuntime::AppleSpeech => AppleSpeech::load(selection).map(Self::AppleSpeech),
+            ModelRuntime::TinyAsr => TinyAsr::load(selection).map(Box::new).map(Self::TinyAsr),
         }
     }
 
@@ -147,6 +151,7 @@ impl Transcriber {
         match self {
             Self::Gguf(model) => model.matches_selection(selection),
             Self::AppleSpeech(model) => model.matches_selection(selection),
+            Self::TinyAsr(model) => model.matches_selection(selection),
         }
     }
 
@@ -155,7 +160,7 @@ impl Transcriber {
     pub fn prewarm(&mut self) -> Result<()> {
         match self {
             Self::Gguf(model) => model.prewarm(),
-            Self::AppleSpeech(_) => Ok(()),
+            Self::AppleSpeech(_) | Self::TinyAsr(_) => Ok(()),
         }
     }
 
@@ -175,6 +180,7 @@ impl Transcriber {
                 model.transcribe_with_language(&samples)
             }
             Self::AppleSpeech(model) => model.transcribe(&samples).map(|result| result.text.into()),
+            Self::TinyAsr(model) => model.transcribe(&samples),
         }
     }
 
@@ -187,6 +193,7 @@ impl Transcriber {
                 model.transcribe_segments(&samples)
             }
             Self::AppleSpeech(model) => model.transcribe(&samples),
+            Self::TinyAsr(model) => model.transcribe_segments(&samples),
         }
     }
 
@@ -203,6 +210,7 @@ impl Transcriber {
                 model.transcribe_segments_in(&samples, language)
             }
             Self::AppleSpeech(model) => model.transcribe(&samples),
+            Self::TinyAsr(model) => model.transcribe_segments_in(&samples, language),
         }
     }
 
@@ -216,15 +224,17 @@ impl Transcriber {
             }
             // Apple Speech segments the whole clip itself.
             Self::AppleSpeech(model) => model.transcribe(&samples),
+            Self::TinyAsr(model) => model.transcribe_timed(&samples),
         }
     }
 
     /// The finest native timings this backend gives: Apple Speech segments,
-    /// and a GGUF model what its metadata advertises.
+    /// TinyASR word timings, and a GGUF model what its metadata advertises.
     pub fn timestamps(&self) -> crate::transcription::transcript::TimestampLevel {
         match self {
             Self::Gguf(model) => model.timestamps(),
             Self::AppleSpeech(_) => crate::transcription::transcript::TimestampLevel::Segment,
+            Self::TinyAsr(model) => model.timestamps(),
         }
     }
 }
@@ -273,6 +283,7 @@ impl WarmTranscriber {
         match &self.active {
             Some(Transcriber::Gguf(model)) => model.model_id(),
             Some(Transcriber::AppleSpeech(_)) => Some(TranscriptionModelId::AppleSpeech),
+            Some(Transcriber::TinyAsr(_)) => Some(TranscriptionModelId::TinyAsr),
             None => None,
         }
     }

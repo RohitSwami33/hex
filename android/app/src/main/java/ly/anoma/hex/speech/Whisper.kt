@@ -69,6 +69,11 @@ internal object SpeechModel {
     private var english = 0L
     /** Whether libhexenglish.so has been loaded in this process: until then nothing touches [Parakeet]. */
     @Volatile private var englishUsed = false
+    /** Telegram TinyASR session and which pack file is loaded (`en-es-it-pt.tzf` or `hi-mr-ur.tzf`). */
+    private var tinyAsr = 0L
+    private var tinyAsrPack: String? = null
+    private var tinyLid = 0L
+    @Volatile private var tinyAsrUsed = false
     /** Android's available memory below which an English dictation keeps today's model, when that is the one loaded,
      * rather than load another: loading is what gets the keyboard's process killed. */
     private const val SHORT_OF_MEMORY = 300_000_000L
@@ -140,10 +145,18 @@ internal object SpeechModel {
     @Synchronized fun decode(app: Context, pcm: ShortArray, count: Int, options: SpeechOptions, job: Long): Decoded {
         val before = opened
         decodeAt = 0L; decodeCpu = -1L; whisperRan = false
-        val decoded = transcribe(engineFor(options), pcm, count, { abandoned == job },
-            english = { audio, n -> openEnglish(app) ?: decodeEnglish(app, audio, n, options.recognitionHints, job) },
-            standard = { audio, n -> decodeStandard(app, audio, n, options.languages.joinToString(",") { it.code }, options.translate,
-                whisperPrompt(options.recognitionHints), job) })
+        val tinyLang = options.spoken.code.takeIf {
+            !options.translate && (it == "en" || it == "hi" || it == "hi-Latn") && options.candidates.size <= 1
+        }
+        val tinyText = if (tinyLang != null) decodeTinyAsr(app, pcm, count, tinyLang, job) else null
+        val decoded = if (tinyText != null) {
+            Decoded(tinyText, ran = RanOn.Standard)
+        } else {
+            transcribe(engineFor(options), pcm, count, { abandoned == job },
+                english = { audio, n -> openEnglish(app) ?: decodeEnglish(app, audio, n, options.recognitionHints, job) },
+                standard = { audio, n -> decodeStandard(app, audio, n, options.languages.joinToString(",") { it.code }, options.translate,
+                    whisperPrompt(options.recognitionHints), job) })
+        }
         val ended = System.nanoTime()
         val started = if (decodeAt != 0L) decodeAt else ended
         val processor = cpuMs().let { if (it < 0 || decodeCpu < 0) -1L else it - decodeCpu }
@@ -253,18 +266,119 @@ internal object SpeechModel {
 
     /** Ends [job]'s decode at whisper.cpp's next check (after an encoder pass or a token). Not under the lock,
      * which that decode holds. */
-    fun abort(job: Long) { abandoned = job; Whisper.abort(job); if (englishUsed) Parakeet.abort(job) }
+    fun abort(job: Long) {
+        abandoned = job
+        Whisper.abort(job)
+        if (englishUsed) Parakeet.abort(job)
+        if (tinyAsrUsed) TinyAsr.abort(job)
+    }
 
     /** Frees the model off the caller's thread (it may wait for a dictation in progress). */
     fun releaseSoon() { timer.execute(::release) }
 
-    @Synchronized private fun release() { pending?.cancel(false); pending = null; unload(); freeEnglish() }
+    @Synchronized private fun release() { pending?.cancel(false); pending = null; unload(); freeEnglish(); freeTinyAsr() }
+
+    private fun extractTinyAsrAsset(app: Context, name: String): File {
+        val dir = File(app.noBackupFilesDir, "tinyasr").apply { mkdirs() }
+        val out = File(dir, name)
+        if (!out.isFile || out.length() == 0L) {
+            val tmp = File(dir, "$name.tmp")
+            app.assets.open("tinyasr/$name").use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            }
+            tmp.renameTo(out)
+        }
+        return out
+    }
+
+    private fun openTinyAsr(app: Context, language: String): Boolean {
+        val pack = TinyAsr.modelFileFor(language)
+        if (tinyAsr != 0L && tinyAsrPack == pack) return true
+        return try {
+            val asrFile = extractTinyAsrAsset(app, pack)
+            val vadFile = extractTinyAsrAsset(app, TinyAsr.VAD_FILE)
+            val paraFile = runCatching { extractTinyAsrAsset(app, TinyAsr.PARA_FILE) }.getOrNull()
+            unload(); freeEnglish(); freeTinyAsr()
+            val handle = TinyAsr.load(asrFile.absolutePath, vadFile.absolutePath, paraFile?.absolutePath, threads)
+            tinyAsrUsed = true
+            opened++
+            if (handle == 0L) {
+                Log.w("HexSpeech", "TinyASR load failed: ${TinyAsr.lastError()}")
+                false
+            } else {
+                tinyAsr = handle
+                tinyAsrPack = pack
+                true
+            }
+        } catch (t: Throwable) {
+            Log.w("HexSpeech", "TinyASR unavailable: ${t.javaClass.simpleName}")
+            false
+        }
+    }
+
+    private fun openTinyLid(app: Context): Long {
+        if (tinyLid != 0L) return tinyLid
+        return try {
+            val lidFile = extractTinyAsrAsset(app, TinyAsr.LID_FILE)
+            val vadFile = extractTinyAsrAsset(app, TinyAsr.VAD_FILE)
+            val handle = TinyAsr.loadLid(lidFile.absolutePath, vadFile.absolutePath, threads)
+            tinyAsrUsed = true
+            tinyLid = handle
+            handle
+        } catch (t: Throwable) {
+            Log.w("HexSpeech", "tinylid unavailable: ${t.javaClass.simpleName}")
+            0L
+        }
+    }
+
+    private fun detectEnOrHi(app: Context, pcm: ShortArray, count: Int): String? {
+        val lid = openTinyLid(app)
+        if (lid == 0L) return null
+        return try {
+            TinyAsr.detectLanguage(lid, pcm, count, "en,hi")
+        } catch (t: Throwable) {
+            Log.w("HexSpeech", "tinylid detect failed: ${t.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun decodeTinyAsr(app: Context, pcm: ShortArray, count: Int, language: String, job: Long): String? {
+        // Automatic English <-> Hinglish detection when either English or Hinglish is selected.
+        val resolved = if (language == "en" || language == "hi-Latn") {
+            when (detectEnOrHi(app, pcm, count)) {
+                "hi" -> "hi-Latn"
+                "en" -> "en"
+                else -> language
+            }
+        } else {
+            language
+        }
+        val modelLang = if (resolved == "hi-Latn") "hi" else resolved
+        if (!openTinyAsr(app, modelLang)) return null
+        decodeStarts()
+        return try {
+            val raw = TinyAsr.decode(tinyAsr, pcm, count, modelLang, 4, job)?.trim() ?: return null
+            if (raw.isEmpty() && abandoned != job) return null
+            if (resolved == "hi-Latn") Hinglish.transliterate(raw) else raw
+        } catch (t: Throwable) {
+            Log.w("HexSpeech", "TinyASR decode failed: ${t.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun freeTinyAsr() {
+        if (tinyAsr != 0L) TinyAsr.free(tinyAsr)
+        tinyAsr = 0L
+        tinyAsrPack = null
+        if (tinyLid != 0L) TinyAsr.freeLid(tinyLid)
+        tinyLid = 0L
+    }
 
     /** Returns whether the downloaded model is the one loaded. */
     private fun load(app: Context): Boolean {
         val installed = ModelStore.small.installed(app)?.absolutePath
         if (handle != 0L && loaded == (installed ?: "")) return installed != null
-        unload(); freeEnglish()
+        unload(); freeEnglish(); freeTinyAsr()
         val path = ModelStore.small.verified(app)?.absolutePath
         if (path != null) {
             if (open(app, path)) return true
@@ -293,6 +407,7 @@ internal object SpeechModel {
         val file = ModelStore.english.verified(app) ?: return EnglishResult.Unavailable(Unready.NoFile)
         if (shortOfMemory(app)) return EnglishResult.Unavailable(Unready.LowMemory)
         unload()
+        freeTinyAsr()
         val loadedSession = try {
             Parakeet.load(file.absolutePath, threads)
         } catch (_: UnsatisfiedLinkError) {

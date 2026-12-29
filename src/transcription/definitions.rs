@@ -110,6 +110,8 @@ pub enum ModelRuntime {
     /// A GGUF file: the catalog's pinned artifact, or an import's own.
     Gguf(Cow<'static, GgufArtifact>),
     AppleSpeech,
+    /// Telegram's TinyASR (`dkaraush/tinyasr`) running from local `.tzf` + VAD files.
+    TinyAsr,
 }
 
 impl From<transcribe_cpp::AllowedLanguages> for AutoLanguages {
@@ -180,6 +182,10 @@ impl ModelDefinition {
     pub(crate) fn available_where(&self, k_quants: bool, parakeet_ultra: bool) -> bool {
         match (&self.runtime, self.id) {
             (ModelRuntime::AppleSpeech, _) => false,
+            #[cfg(target_os = "macos")]
+            (ModelRuntime::TinyAsr, _) => true,
+            #[cfg(not(target_os = "macos"))]
+            (ModelRuntime::TinyAsr, _) => false,
             (ModelRuntime::Gguf(_), TranscriptionModelId::Custom(id)) => {
                 super::custom_models::usable(id)
                     && (!super::custom_models::uses_k_quants(id) || k_quants)
@@ -308,6 +314,12 @@ impl ModelDefinition {
     pub fn size_label(&self) -> String {
         match &self.runtime {
             ModelRuntime::AppleSpeech => "Managed".into(),
+            #[cfg(target_os = "macos")]
+            ModelRuntime::TinyAsr => {
+                format!("{} MB", crate::tiny_asr::APPROX_DOWNLOAD_BYTES / 1_000_000)
+            }
+            #[cfg(not(target_os = "macos"))]
+            ModelRuntime::TinyAsr => "34 MB".into(),
             ModelRuntime::Gguf(artifact) if artifact.bytes >= 1_000_000_000 => {
                 format!("{:.1} GB", artifact.bytes as f64 / 1_000_000_000.0)
             }
@@ -323,7 +335,7 @@ impl ModelDefinition {
             ModelRuntime::Gguf(artifact) => {
                 super::readiness::vocabulary_use_for_architecture(artifact.architecture)
             }
-            ModelRuntime::AppleSpeech => VocabularyUse::None,
+            ModelRuntime::AppleSpeech | ModelRuntime::TinyAsr => VocabularyUse::None,
         }
     }
 
@@ -385,6 +397,10 @@ impl ModelDefinition {
         match &self.runtime {
             ModelRuntime::Gguf(artifact) => Some(artifact.bytes),
             ModelRuntime::AppleSpeech => None,
+            #[cfg(target_os = "macos")]
+            ModelRuntime::TinyAsr => Some(crate::tiny_asr::APPROX_DOWNLOAD_BYTES),
+            #[cfg(not(target_os = "macos"))]
+            ModelRuntime::TinyAsr => None,
         }
     }
 }
@@ -733,6 +749,17 @@ pub const MODELS: &[ModelDefinition] = &[
         streams: false,
         runtime: ModelRuntime::AppleSpeech,
         languages: languages(&["*"]),
+        accepts_language_hint: true,
+        supports_language_detection: false,
+    },
+    ModelDefinition {
+        id: TranscriptionModelId::TinyAsr,
+        name: text("TinyASR (Telegram)"),
+        realtime: "On device",
+        word_error_rate: None,
+        streams: false,
+        runtime: ModelRuntime::TinyAsr,
+        languages: languages(&["en", "es", "it", "pt", "hi", "mr", "ur"]),
         accepts_language_hint: true,
         supports_language_detection: false,
     },

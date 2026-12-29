@@ -53,6 +53,7 @@ pub enum TranscriptionModelId {
     KbWhisperMedium,
     GraniteSpeech5,
     AppleSpeech,
+    TinyAsr,
     Custom(CustomModelId),
 }
 
@@ -95,6 +96,7 @@ impl TranscriptionModelId {
             Self::KbWhisperMedium => "kb_whisper_medium",
             Self::GraniteSpeech5 => "granite_speech_5",
             Self::AppleSpeech => "apple_speech",
+            Self::TinyAsr => "tiny_asr",
             Self::Custom(id) => id.as_str(),
         }
     }
@@ -139,6 +141,7 @@ impl FromStr for TranscriptionModelId {
             "kb_whisper_medium" => Ok(Self::KbWhisperMedium),
             "granite_speech_5" => Ok(Self::GraniteSpeech5),
             "apple_speech" => Ok(Self::AppleSpeech),
+            "tiny_asr" => Ok(Self::TinyAsr),
             _ => CustomModelId::parse(value)
                 .map(Self::Custom)
                 .ok_or_else(|| eyre!("unknown transcription model: {value}")),
@@ -518,10 +521,17 @@ pub fn is_installed(model: &ModelDefinition, language: &str) -> bool {
         ModelRuntime::AppleSpeech => crate::apple_speech::AppleSpeech::is_ready(language),
         #[cfg(not(target_os = "macos"))]
         ModelRuntime::AppleSpeech => false,
+        #[cfg(target_os = "macos")]
+        ModelRuntime::TinyAsr => crate::tiny_asr::is_installed(),
+        #[cfg(not(target_os = "macos"))]
+        ModelRuntime::TinyAsr => false,
     }
 }
 
 pub fn is_verified(model: &ModelDefinition) -> bool {
+    if matches!(model.runtime, ModelRuntime::TinyAsr) {
+        return is_installed(model, "en");
+    }
     if let TranscriptionModelId::Custom(id) = model.id {
         return super::custom_models::status(id) == super::custom_models::Status::Ready;
     }
@@ -538,6 +548,17 @@ pub use super::readiness::{is_ready, needs_check};
 
 pub fn verify_installed(model: &ModelDefinition, canceled: &AtomicBool) -> Result<PathBuf> {
     check_canceled(canceled)?;
+    #[cfg(target_os = "macos")]
+    if matches!(model.runtime, ModelRuntime::TinyAsr) {
+        let asr = crate::tiny_asr::asr_path()?;
+        if !crate::tiny_asr::is_installed() {
+            bail!(
+                "TinyASR model files not found in {}",
+                crate::tiny_asr::model_dir()?.display()
+            );
+        }
+        return Ok(asr);
+    }
     if let TranscriptionModelId::Custom(id) = model.id {
         return super::custom_models::verify(id, canceled);
     }
@@ -1442,7 +1463,7 @@ mod tests {
             .iter()
             .filter_map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => Some(artifact.as_ref()),
-                ModelRuntime::AppleSpeech => None,
+                ModelRuntime::AppleSpeech | ModelRuntime::TinyAsr => None,
             })
             .chain([&SPEECH_DETECTOR_ARTIFACT]);
         for artifact in artifacts {
@@ -1481,7 +1502,7 @@ mod tests {
             .iter()
             .filter_map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => Some(artifact.as_ref()),
-                ModelRuntime::AppleSpeech => None,
+                ModelRuntime::AppleSpeech | ModelRuntime::TinyAsr => None,
             })
             .chain([&SPEECH_DETECTOR_ARTIFACT]);
         for artifact in artifacts {
@@ -1509,7 +1530,9 @@ mod tests {
             .filter(|model| model.streams)
             .map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => artifact.variant.to_string(),
-                ModelRuntime::AppleSpeech => panic!("a streaming model has a GGUF artifact"),
+                ModelRuntime::AppleSpeech | ModelRuntime::TinyAsr => {
+                    panic!("a streaming model has a GGUF artifact")
+                }
             })
             .collect::<Vec<_>>();
         assert_eq!(

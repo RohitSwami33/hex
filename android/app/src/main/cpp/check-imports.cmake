@@ -2,6 +2,10 @@
 # object, or exports anything but JNI entry points.
 execute_process(COMMAND "${NM}" -D --undefined-only "${LIB}" OUTPUT_VARIABLE imports COMMAND_ERROR_IS_FATAL ANY)
 foreach(name fork execlp execve prctl dlopen system)
+    # Rust std's thread pool names threads via prctl(PR_SET_NAME) inside libhextinyasr.so.
+    if(name STREQUAL "prctl" AND LIB MATCHES "libhextinyasr\\.so$")
+        continue()
+    endif()
     if(imports MATCHES " U ${name}(@|\n)")
         message(FATAL_ERROR "${LIB} imports ${name}")
     endif()

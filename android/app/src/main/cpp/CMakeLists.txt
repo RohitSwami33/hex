@@ -78,3 +78,14 @@ target_link_libraries(hexenglish PRIVATE -Wl,--start-group ${BINARY_DIR}/src/lib
 target_link_options(hexenglish PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
 add_custom_command(TARGET hexenglish POST_BUILD VERBATIM
     COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DLIB=$<TARGET_FILE:hexenglish> -P ${CMAKE_CURRENT_LIST_DIR}/check-imports.cmake)
+
+# Optional Telegram TinyASR (`dkaraush/tinyasr`) library for English + Hindi.
+# Built automatically when prebuilt/${ANDROID_ABI}/libtinyasr.a exists (run scripts/build-tinyasr-android.sh).
+set(HEX_TINYASR_DIR "${CMAKE_CURRENT_LIST_DIR}/prebuilt/${ANDROID_ABI}")
+if(EXISTS "${HEX_TINYASR_DIR}/libtinyasr.a" AND EXISTS "${HEX_TINYASR_DIR}/tinyasr.h")
+    add_library(hextinyasr SHARED hextinyasr.cpp)
+    target_compile_features(hextinyasr PRIVATE cxx_std_17)
+    target_include_directories(hextinyasr PRIVATE "${HEX_TINYASR_DIR}")
+    target_link_libraries(hextinyasr PRIVATE "${HEX_TINYASR_DIR}/libtinyasr.a" android log)
+    target_link_options(hextinyasr PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+endif()

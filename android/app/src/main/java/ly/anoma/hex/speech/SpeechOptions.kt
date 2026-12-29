@@ -59,6 +59,8 @@ internal enum class DictationLanguage(val code: String, val label: String, val l
     // Indonesian is typed on the English keys, with no typing model of its own yet, as Polski is. Its name is the one
     // Android gives it in its own language.
     Indonesian("id", "Indonesia", null),
+    Hinglish("hi-Latn", "Hinglish", Spoken.English),
+    Hindi("hi", "हिन्दी", null),
     Greek("el", "Ελληνικά", Spoken.Greek);
 
     companion object {
